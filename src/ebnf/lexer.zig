@@ -47,6 +47,7 @@ pub const Lexer = struct {
             self.alloc.free(owned);
             return existing;
         }
+        errdefer self.alloc.free(owned);
         try self.lit_intern.put(owned, owned);
         return owned;
     }

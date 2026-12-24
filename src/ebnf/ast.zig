@@ -10,6 +10,10 @@ pub const Error = error{
     UnreachableRule,
     AmbiguousChoice,
     IoError,
+    /// Brackets or rules nested deeper than the configured limit.
+    NestingTooDeep,
+    /// Recognition took more steps than the configured limit.
+    StepLimitExceeded,
 };
 
 pub const ExprTag = enum {
@@ -123,6 +127,18 @@ pub const AST = struct {
         return null;
     }
 
+    /// Name -> index of every rule (the first one of a name, as `ruleIndex`).
+    /// For callers that look up many names; the caller deinits the map.
+    pub fn ruleMap(self: *const AST, alloc: std.mem.Allocator) !std.StringHashMap(usize) {
+        var map = std.StringHashMap(usize).init(alloc);
+        errdefer map.deinit();
+        for (self.rules, 0..) |rule, i| {
+            const entry = try map.getOrPut(rule.name);
+            if (!entry.found_existing) entry.value_ptr.* = i;
+        }
+        return map;
+    }
+
     pub fn ensureNoDuplicates(self: *const AST) !void {
         var set = std.StringHashMap(void).init(self.alloc);
         defer set.deinit();
@@ -192,24 +208,76 @@ pub const AST = struct {
     // Compute nullability (can match empty)
     pub fn nullableSet(self: *const AST, alloc: std.mem.Allocator) !std.StringHashMap(bool) {
         var nulls = std.StringHashMap(bool).init(alloc);
-        defer if (true) {} else nulls.deinit(); // caller owns
-        // initialize false
+        errdefer nulls.deinit(); // caller owns
         for (self.rules) |r| try nulls.put(r.name, false);
 
-        var changed = true;
-        while (changed) {
-            changed = false;
-            for (self.rules) |r| {
-                const old = nulls.get(r.name).?;
-                const now = try canEmpty(self, &nulls, r.expr);
-                if (now != old) {
-                    try nulls.put(r.name, now);
-                    changed = true;
-                }
+        var index = try self.ruleMap(alloc);
+        defer index.deinit();
+        var graph = NullableGraph{ .alloc = alloc, .index = &index };
+        defer graph.deinit();
+        // The first nodes stand for the rules, each waiting for its expression.
+        for (self.rules) |_| try graph.nodes.append(alloc, .{ .missing = 1 });
+        for (self.rules) |r| try graph.add(r.expr, index.get(r.name).?);
+
+        while (graph.ready.pop()) |id| {
+            if (id < self.rules.len) {
+                try nulls.put(self.rules[id].name, true);
+                var use = graph.nodes.items[id].uses;
+                while (use) |u| : (use = graph.nodes.items[u].uses) try graph.ready.append(alloc, u);
+            } else {
+                const parent = &graph.nodes.items[graph.nodes.items[id].parent];
+                if (parent.missing == 0) continue;
+                parent.missing -= 1;
+                if (parent.missing == 0) try graph.ready.append(alloc, graph.nodes.items[id].parent);
             }
         }
         return nulls;
     }
+
+    /// Expressions as nodes that count how many of their parts must still turn
+    /// out nullable. Every node becomes ready at most once, so the work is
+    /// linear in the size of the grammar.
+    const NullableGraph = struct {
+        const Node = struct {
+            missing: usize,
+            parent: usize = 0,
+            /// Of a rule: its first use. Of a use: the next one of that rule.
+            uses: ?usize = null,
+        };
+
+        alloc: std.mem.Allocator,
+        index: *const std.StringHashMap(usize),
+        nodes: std.ArrayList(Node) = .empty,
+        ready: std.ArrayList(usize) = .empty,
+
+        fn deinit(self: *NullableGraph) void {
+            self.nodes.deinit(self.alloc);
+            self.ready.deinit(self.alloc);
+        }
+
+        fn add(self: *NullableGraph, e: ExprRef, parent: usize) !void {
+            const id = self.nodes.items.len;
+            var node = Node{ .missing = 0, .parent = parent };
+            switch (e.*) {
+                .empty, .opt, .rep => {},
+                .literal => |lit| if (lit.len > 0) return,
+                .ident => |name| {
+                    const rule = self.index.get(name) orelse return;
+                    node.missing = 1;
+                    node.uses = self.nodes.items[rule].uses;
+                    self.nodes.items[rule].uses = id;
+                },
+                .seq => |items| node.missing = items.len,
+                .choice => node.missing = 1,
+            }
+            try self.nodes.append(self.alloc, node);
+            if (node.missing == 0) try self.ready.append(self.alloc, id);
+            switch (e.*) {
+                .seq, .choice => |parts| for (parts) |part| try self.add(part, id),
+                else => {},
+            }
+        }
+    };
 
     fn canEmpty(self: *const AST, nulls: *std.StringHashMap(bool), e: ExprRef) !bool {
         return switch (e.*) {
@@ -301,53 +369,50 @@ pub const AST = struct {
         }
     }
 
+    /// Search for a cycle among the leading nonterminals. Every rule is expanded
+    /// once, on an explicit stack: neither the number of paths through the
+    /// grammar nor their length matters.
     pub fn checkLeftRecursion(self: *const AST) !void {
         const temp_alloc = self.alloc;
         var nulls = try self.nullableSet(temp_alloc);
         defer nulls.deinit();
+        var index = try self.ruleMap(temp_alloc);
+        defer index.deinit();
 
-        for (self.rules) |r| {
-            // DFS over leading nonterminals
-            var stack: std.ArrayList([]const u8) = .empty;
-            defer stack.deinit(temp_alloc);
-            try stack.append(temp_alloc, r.name);
-            if (try dfsLeftRec(self, temp_alloc, &nulls, r.name, &stack)) {
-                return Error.LeftRecursion;
-            }
-        }
-    }
+        const State = enum { unvisited, open, done };
+        const states = try temp_alloc.alloc(State, self.rules.len);
+        defer temp_alloc.free(states);
+        @memset(states, .unvisited);
 
-    fn dfsLeftRec(
-        self: *const AST,
-        alloc: std.mem.Allocator,
-        nulls: *std.StringHashMap(bool),
-        start: []const u8,
-        stack: *std.ArrayList([]const u8),
-    ) !bool {
-        const top = stack.items[stack.items.len - 1];
-        const idx = self.ruleIndex(top) orelse return false;
-        var ln = try self.leadingNT(alloc, self.rules[idx].expr, nulls);
-        defer ln.deinit();
+        const Visit = struct { rule: usize, leave: bool };
+        var stack: std.ArrayList(Visit) = .empty;
+        defer stack.deinit(temp_alloc);
 
-        var it = ln.iterator();
-        while (it.next()) |e| {
-            const nt = e.key_ptr.*;
-            if (std.mem.eql(u8, nt, start)) return true;
-            var visited = false;
-            for (stack.items) |seen| {
-                if (std.mem.eql(u8, nt, seen)) {
-                    visited = true;
-                    break;
+        for (0..self.rules.len) |root| {
+            try stack.append(temp_alloc, .{ .rule = root, .leave = false });
+            while (stack.pop()) |visit| {
+                if (visit.leave) {
+                    states[visit.rule] = .done;
+                    continue;
+                }
+                switch (states[visit.rule]) {
+                    .done => continue,
+                    // Still open, so this visit comes from one of its descendants.
+                    .open => return Error.LeftRecursion,
+                    .unvisited => {},
+                }
+                states[visit.rule] = .open;
+                try stack.append(temp_alloc, .{ .rule = visit.rule, .leave = true });
+
+                var leading = try self.leadingNT(temp_alloc, self.rules[visit.rule].expr, &nulls);
+                defer leading.deinit();
+                var it = leading.keyIterator();
+                while (it.next()) |name| {
+                    const next = index.get(name.*) orelse continue;
+                    try stack.append(temp_alloc, .{ .rule = next, .leave = false });
                 }
             }
-            if (!visited) {
-                try stack.append(alloc, nt);
-                const found = try dfsLeftRec(self, alloc, nulls, start, stack);
-                _ = stack.pop();
-                if (found) return true;
-            }
         }
-        return false;
     }
 
     pub fn checkReachability(self: *const AST, start: []const u8) !void {

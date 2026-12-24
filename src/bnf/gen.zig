@@ -32,12 +32,22 @@ pub const Overrides = std.StringArrayHashMapUnmanaged([]const []const u8);
 
 pub const GenOptions = struct {
     start: []const u8,
+    /// Past either of these two, generation takes the shortest way to the end.
+    /// That way still emits everything the grammar demands, so the output can
+    /// become longer than `max_len`.
     max_depth: u32 = 64,
     max_len: usize = 8192,
+    /// Hard limit on the work: grammar nodes expanded plus bytes emitted. A
+    /// small grammar can demand a sentence of exponential length; exceeding
+    /// this gives `error.StepLimitExceeded`.
+    max_steps: usize = 4 * 1024 * 1024,
+    /// Hard limit on nested nodes and rules, each of which is a recursive call;
+    /// exceeding it gives `error.NestingTooDeep`.
+    max_nesting: usize = 2048,
     overrides: ?*const Overrides = null,
 };
 
-pub const GenError = error{ UnknownRule, NoFiniteDerivation, OutOfMemory };
+pub const GenError = error{ UnknownRule, NoFiniteDerivation, StepLimitExceeded, NestingTooDeep, OutOfMemory };
 
 /// Fixpoint minimal-derivation cost per rule: terminals (`keyword`/`char`)
 /// cost 1, `impl_defined` costs 0, `opt` costs 0 (it can always be skipped),
@@ -108,6 +118,8 @@ const Gen = struct {
     costs: *const std.StringArrayHashMapUnmanaged(u32),
     out: std.ArrayListUnmanaged(u8) = .empty,
     depth: u32 = 0,
+    steps: usize = 0,
+    nesting: usize = 0,
 
     // Termination rests on two cost invariants, not on a depth ceiling:
     // (1) `nodeCost` charges +1 per nonterm indirection, so the minimal-cost
@@ -126,8 +138,14 @@ const Gen = struct {
         return self.depth > self.opts.max_depth or self.out.items.len > self.opts.max_len;
     }
 
+    fn addSteps(self: *Gen, n: usize) error{StepLimitExceeded}!void {
+        if (n > self.opts.max_steps - self.steps) return error.StepLimitExceeded;
+        self.steps += n;
+    }
+
     fn emitToken(self: *Gen, tok: []const u8) !void {
         if (tok.len == 0) return;
+        try self.addSteps(tok.len);
         if (self.out.items.len != 0) try self.out.append(self.gpa, ' ');
         try self.out.appendSlice(self.gpa, tok);
     }
@@ -150,6 +168,10 @@ const Gen = struct {
     }
 
     fn genNode(self: *Gen, n: *const bnf.Node) GenError!void {
+        try self.addSteps(1);
+        if (self.nesting >= self.opts.max_nesting) return error.NestingTooDeep;
+        self.nesting += 1;
+        defer self.nesting -= 1;
         switch (n.*) {
             .keyword => |kw| try self.emitToken(kw),
             .char => |c| {
@@ -293,6 +315,39 @@ test "gen: unknown rule and infinite grammar errors" {
     var cs = ChoiceSource{ .bytes = .{ .data = &.{} } };
     try std.testing.expectError(error.UnknownRule, generate(std.testing.allocator, &g, .{ .start = "nope" }, &cs));
     try std.testing.expectError(error.NoFiniteDerivation, generate(std.testing.allocator, &g, .{ .start = "loop" }, &cs));
+}
+
+test "gen: work and nesting are limited" {
+    const gpa = std.testing.allocator;
+    // Every rule holds the next one twice: 2^30 tokens, or none at all.
+    for ([_][]const u8{ "X", "!! nothing" }) |leaf| {
+        var src: std.ArrayListUnmanaged(u8) = .empty;
+        defer src.deinit(gpa);
+        for (0..30) |i| try src.print(gpa, "<r{d}> ::=\n    <r{d}> <r{d}>\n", .{ i, i + 1, i + 1 });
+        try src.print(gpa, "<r30> ::=\n    {s}\n", .{leaf});
+        var g = try bnf.parse(gpa, src.items);
+        defer g.deinit();
+        var cs = ChoiceSource{ .bytes = .{ .data = &.{} } };
+        try std.testing.expectError(error.StepLimitExceeded, generate(gpa, &g, .{ .start = "r0" }, &cs));
+        // The same grammar within the limit.
+        const out = try generate(gpa, &g, .{ .start = "r20" }, &cs);
+        defer gpa.free(out);
+        const tokens = std.mem.count(u8, out, "X");
+        try std.testing.expectEqual(@as(usize, if (leaf.len == 1) 1024 else 0), tokens);
+    }
+
+    // A chain of rules, listed from its end so that the costs settle in one pass.
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    defer src.deinit(gpa);
+    try src.appendSlice(gpa, "<r0> ::=\n    X\n");
+    for (1..100_000) |i| try src.print(gpa, "<r{d}> ::=\n    <r{d}>\n", .{ i, i - 1 });
+    var g = try bnf.parse(gpa, src.items);
+    defer g.deinit();
+    var cs = ChoiceSource{ .bytes = .{ .data = &.{} } };
+    try std.testing.expectError(error.NestingTooDeep, generate(gpa, &g, .{ .start = "r99999" }, &cs));
+    const out = try generate(gpa, &g, .{ .start = "r1000" }, &cs);
+    defer gpa.free(out);
+    try std.testing.expectEqualStrings("X", out);
 }
 
 test "gen: unit-production cycle with escape terminates (recursive alt first)" {

@@ -100,7 +100,12 @@ pub const Generated = emitter.Generated;
 pub const GeneratedFile = emitter.GeneratedFile;
 
 /// Parse EBNF into AST
-pub const ParseOptions = struct { permissive: bool = false };
+pub const ParseOptions = struct {
+    permissive: bool = false,
+    /// Brackets that may be open at once; more give `error.NestingTooDeep`.
+    /// Parsing, validation and generation recurse once per level.
+    max_depth: usize = 256,
+};
 
 pub fn parseEbnf(alloc: std.mem.Allocator, src: []const u8) !ast.AST {
     return ebnf_parser.parseWithOpts(alloc, src, .{});
@@ -191,8 +196,29 @@ pub const RecognizeResult = struct {
     reason: []const u8, // "Unexpected", "Trailing input", etc.
 };
 
+pub const RecognizeOptions = struct {
+    /// Rules and expressions that may be nested while matching; more give
+    /// `error.NestingTooDeep`. Every level is a recursive call. A left-recursive
+    /// rule reaches the limit without consuming input.
+    max_depth: usize = 2048,
+    /// Expressions that may be tried; more give `error.StepLimitExceeded`.
+    /// Backtracking can take time exponential in the length of the input.
+    max_steps: usize = 16 * 1024 * 1024,
+};
+
 /// Recognize an input string using the AST (ordered choice, greedy repetition, longest-match lexer).
 pub fn recognize(alloc: std.mem.Allocator, grammar: *const ast.AST, start_rule: []const u8, input: []const u8) !RecognizeResult {
+    return recognizeOpts(alloc, grammar, start_rule, input, .{});
+}
+
+/// `recognize` with limits of the caller's choice.
+pub fn recognizeOpts(
+    alloc: std.mem.Allocator,
+    grammar: *const ast.AST,
+    start_rule: []const u8,
+    input: []const u8,
+    opts: RecognizeOptions,
+) !RecognizeResult {
     const terms = try collectTerminalsOrder(alloc, grammar);
     defer alloc.free(terms);
 
@@ -209,86 +235,110 @@ pub fn recognize(alloc: std.mem.Allocator, grammar: *const ast.AST, start_rule: 
 
     var s = Scan{ .input = input, .terms = terms, .skip_ws = skip_ws };
 
-    const idx = grammar.ruleIndex(start_rule) orelse return Error.UndefinedSymbol;
+    var rules = try grammar.ruleMap(alloc);
+    defer rules.deinit();
+    const idx = rules.get(start_rule) orelse return Error.UndefinedSymbol;
     const start = grammar.rules[idx].expr;
 
-    var farthest: usize = 0;
-    const ok = try recExpr(alloc, grammar, &s, start, &farthest);
-    if (!ok) return .{ .ok = false, .index = farthest, .reason = "Unexpected" };
+    var rec = Recognizer{
+        .g = grammar,
+        .rules = &rules,
+        .s = &s,
+        .depth_left = opts.max_depth,
+        .steps_left = opts.max_steps,
+    };
+    const ok = try rec.expr(start);
+    if (!ok) return .{ .ok = false, .index = rec.farthest, .reason = "Unexpected" };
 
     s.skipWS();
     if (!s.atEnd()) return .{ .ok = false, .index = s.idx, .reason = "Trailing input" };
     return .{ .ok = true, .index = s.idx, .reason = "" };
 }
 
-fn recExpr(alloc: std.mem.Allocator, g: *const ast.AST, s: *Scan, e: ast.ExprRef, farthest: *usize) !bool {
-    switch (e.*) {
-        .empty => return true,
-        .literal => |lit| {
-            const m = s.save();
-            if (s.matchLit(lit)) return true;
-            if (s.idx > farthest.*) farthest.* = s.idx;
-            s.restore(m);
-            return false;
-        },
-        .ident => |nm| {
-            const ri = g.ruleIndex(nm) orelse return false;
-            const m = s.save();
-            if (try recExpr(alloc, g, s, g.rules[ri].expr, farthest)) return true;
-            if (s.idx > farthest.*) farthest.* = s.idx;
-            s.restore(m);
-            return false;
-        },
-        .opt => |sub| {
-            const m = s.save();
-            if (!try recExpr(alloc, g, s, sub, farthest)) s.restore(m);
-            return true;
-        },
-        .rep => |sub| {
-            // Reject empty repetition earlier during validation; here just greedily repeat while progress is made.
-            while (true) {
-                const mark = s.save();
-                if (!try recExpr(alloc, g, s, sub, farthest)) {
-                    s.restore(mark);
-                    break;
-                }
-                if (s.idx == mark) break; // safety guard
-            }
-            return true;
-        },
-        .seq => |items| {
-            const m = s.save();
-            var j: usize = 0;
-            while (j < items.len) : (j += 1) {
-                if (!(try recExpr(alloc, g, s, items[j], farthest))) {
-                    s.restore(m);
-                    return false;
-                }
-            }
-            return true;
-        },
-        .choice => |alts| {
-            var best_end: ?usize = null;
-            var best_idx: usize = s.idx;
-            var i: usize = 0;
-            while (i < alts.len) : (i += 1) {
+const Recognizer = struct {
+    g: *const ast.AST,
+    rules: *const std.StringHashMap(usize),
+    s: *Scan,
+    farthest: usize = 0,
+    depth_left: usize,
+    steps_left: usize,
+
+    fn expr(self: *Recognizer, e: ast.ExprRef) Error!bool {
+        const s = self.s;
+        if (self.steps_left == 0) return Error.StepLimitExceeded;
+        self.steps_left -= 1;
+        if (self.depth_left == 0) return Error.NestingTooDeep;
+        self.depth_left -= 1;
+        defer self.depth_left += 1;
+
+        switch (e.*) {
+            .empty => return true,
+            .literal => |lit| {
                 const m = s.save();
-                if (try recExpr(alloc, g, s, alts[i], farthest)) return true; // ordered choice: first success
-                if (s.idx > best_idx) {
-                    best_idx = s.idx;
-                    best_end = s.idx;
-                }
+                if (s.matchLit(lit)) return true;
+                if (s.idx > self.farthest) self.farthest = s.idx;
                 s.restore(m);
-            }
-            if (best_end) |fe| {
-                if (fe > farthest.*) {
-                    farthest.* = fe;
+                return false;
+            },
+            .ident => |nm| {
+                const ri = self.rules.get(nm) orelse return false;
+                const m = s.save();
+                if (try self.expr(self.g.rules[ri].expr)) return true;
+                if (s.idx > self.farthest) self.farthest = s.idx;
+                s.restore(m);
+                return false;
+            },
+            .opt => |sub| {
+                const m = s.save();
+                if (!try self.expr(sub)) s.restore(m);
+                return true;
+            },
+            .rep => |sub| {
+                // Reject empty repetition earlier during validation; here just greedily repeat while progress is made.
+                while (true) {
+                    const mark = s.save();
+                    if (!try self.expr(sub)) {
+                        s.restore(mark);
+                        break;
+                    }
+                    if (s.idx == mark) break; // safety guard
                 }
-            }
-            return false;
-        },
+                return true;
+            },
+            .seq => |items| {
+                const m = s.save();
+                var j: usize = 0;
+                while (j < items.len) : (j += 1) {
+                    if (!(try self.expr(items[j]))) {
+                        s.restore(m);
+                        return false;
+                    }
+                }
+                return true;
+            },
+            .choice => |alts| {
+                var best_end: ?usize = null;
+                var best_idx: usize = s.idx;
+                var i: usize = 0;
+                while (i < alts.len) : (i += 1) {
+                    const m = s.save();
+                    if (try self.expr(alts[i])) return true; // ordered choice: first success
+                    if (s.idx > best_idx) {
+                        best_idx = s.idx;
+                        best_end = s.idx;
+                    }
+                    s.restore(m);
+                }
+                if (best_end) |fe| {
+                    if (fe > self.farthest) {
+                        self.farthest = fe;
+                    }
+                }
+                return false;
+            },
+        }
     }
-}
+};
 
 // ------------------- Unit Tests -------------------
 test "lexer handles literals and ident" {
@@ -631,6 +681,265 @@ test "execute generated integer binary" {
         \\pub fn main() !void { try gen.recognize_integer("-123"); }
     ;
     try std.testing.expect(try writeMainAndCompileRun(tmp.dir, gpa, main_code));
+}
+
+test "generated code contains literals and names only in escaped form" {
+    const gpa = std.testing.allocator;
+    // Quote, backslash, control bytes and a non-ASCII character, both as a whole
+    // rule body and inside a sequence; then a literal that looks like code.
+    const src =
+        \\start ::= special "<" special code ">"
+        \\special ::= "\"\\\n\r\t\x00\xffé'"
+        \\code ::= "\"); } comptime { @compileError(\"injected\"); } fn f() void { _ = (\""
+    ;
+    var astv = try parseEbnf(gpa, src);
+    defer astv.deinit();
+    // A name can only contain other characters if the caller sets it.
+    for (astv.rules) |*rule| {
+        if (std.mem.eql(u8, rule.name, "start")) rule.name = "a\"\n b";
+    }
+    var gen = try generateZig(gpa, &astv, .{ .module_name = "escaped", .start_rule = "a\"\n b" });
+    defer gen.deinit(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeGeneratedFiles(tmp.dir, gen.files);
+    // The recognizer runs at compile time, so compiling proves the behavior too.
+    const main_code =
+        \\const gen = @import("escaped/mod.zig");
+        \\const special = "\"\\\n\r\t\x00\xffé'";
+        \\const code = "\"); } comptime { @compileError(\"injected\"); } fn f() void { _ = (\"";
+        \\comptime {
+        \\    @setEvalBranchQuota(100_000);
+        \\    gen.@"recognize_a\"\n b"(special ++ "<" ++ special ++ code ++ ">") catch unreachable;
+        \\}
+        \\pub fn main() void {}
+    ;
+    try std.testing.expect(try writeMainAndCompileRun(tmp.dir, gpa, main_code));
+
+    var stub = try generateZig(gpa, &astv, .{ .backend = .Stub, .module_name = "escaped", .start_rule = "a\"\n b" });
+    defer stub.deinit(gpa);
+    try std.testing.expect(std.mem.indexOf(u8, stub.files[0].contents, "fn @\"rule_a\\\"\\n b\"() bool") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stub.files[0].contents, "pub fn @\"recognize_a\\\"\\n b\"(input") != null);
+}
+
+test "generated header and demo escape names" {
+    const gpa = std.testing.allocator;
+    var astv = try parseEbnfOpts(gpa, "a ::= b", .{ .permissive = true });
+    defer astv.deinit();
+    const name = "x\n@compileError(\"injected\");";
+    for (astv.rules) |*rule| rule.name = name;
+    // Unique names again: only the synthetic stub keeps the special one.
+    astv.rules[0].name = "a";
+    var gen = try generateZig(gpa, &astv, .{ .module_name = "m", .start_rule = name, .emit_cli_demo = true });
+    defer gen.deinit(gpa);
+    for (gen.files) |file| {
+        try std.testing.expect(std.mem.indexOf(u8, file.contents, "\n@compileError") == null);
+    }
+}
+
+/// `open` repeated, `middle`, then `close` repeated.
+fn nested(gpa: std.mem.Allocator, open: []const u8, middle: []const u8, close: []const u8, depth: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (0..depth) |_| try out.appendSlice(gpa, open);
+    try out.appendSlice(gpa, middle);
+    for (0..depth) |_| try out.appendSlice(gpa, close);
+    return out.toOwnedSlice(gpa);
+}
+
+test "parser limits nesting" {
+    const gpa = std.testing.allocator;
+    for ([_][2][]const u8{ .{ "[", "]" }, .{ "{", "}" } }) |brackets| {
+        for ([_]usize{ 3, 4, 100_000 }) |depth| {
+            const body = try nested(gpa, brackets[0], "\"x\"", brackets[1], depth);
+            defer gpa.free(body);
+            const src = try std.mem.concat(gpa, u8, &.{ "a ::= ", body });
+            defer gpa.free(src);
+            if (depth <= 3) {
+                var astv = try parseEbnfOpts(gpa, src, .{ .max_depth = 3 });
+                astv.deinit();
+            } else {
+                try std.testing.expectError(Error.NestingTooDeep, parseEbnfOpts(gpa, src, .{ .max_depth = 3 }));
+            }
+            if (depth == 100_000) try std.testing.expectError(Error.NestingTooDeep, parseEbnf(gpa, src));
+        }
+    }
+    // Brackets side by side do not add up.
+    var astv = try parseEbnfOpts(gpa, "a ::= [\"x\"] {\"y\"} [\"z\"]", .{ .max_depth = 1 });
+    astv.deinit();
+
+    // Validation and generation handle the deepest expression allowed.
+    const body = try nested(gpa, "[", "\"x\"", "]", 256);
+    defer gpa.free(body);
+    const src = try std.mem.concat(gpa, u8, &.{ "a ::= ", body });
+    defer gpa.free(src);
+    var deepest = try parseEbnf(gpa, src);
+    defer deepest.deinit();
+    var gen = try generateZig(gpa, &deepest, .{ .start_rule = "a" });
+    gen.deinit(gpa);
+}
+
+test "recognize limits nesting" {
+    const gpa = std.testing.allocator;
+    var parens = try parseEbnf(gpa, "e ::= \"(\" e \")\" | \"x\"");
+    defer parens.deinit();
+    const deep = try nested(gpa, "(", "x", ")", 100_000);
+    defer gpa.free(deep);
+    try std.testing.expectError(Error.NestingTooDeep, recognize(gpa, &parens, "e", deep));
+    const shallow = try nested(gpa, "(", "x", ")", 500);
+    defer gpa.free(shallow);
+    try std.testing.expect((try recognize(gpa, &parens, "e", shallow)).ok);
+    try std.testing.expectError(Error.NestingTooDeep, recognizeOpts(gpa, &parens, "e", shallow, .{ .max_depth = 100 }));
+
+    // Left recursion, which `recognize` does not check for.
+    var loop = try parseEbnf(gpa, "a ::= a");
+    defer loop.deinit();
+    try std.testing.expectError(Error.NestingTooDeep, recognize(gpa, &loop, "a", "x"));
+}
+
+test "recognize limits backtracking" {
+    const gpa = std.testing.allocator;
+    var g = try parseEbnf(gpa, "e ::= \"(\" e \"a\" | \"(\" e \"b\" | \"x\"");
+    defer g.deinit();
+    const input = try nested(gpa, "(", "x", "", 64);
+    defer gpa.free(input);
+    try std.testing.expectError(Error.StepLimitExceeded, recognize(gpa, &g, "e", input));
+    try std.testing.expect((try recognize(gpa, &g, "e", "((xba")).ok);
+    try std.testing.expectError(Error.StepLimitExceeded, recognizeOpts(gpa, &g, "e", "((xba", .{ .max_steps = 5 }));
+}
+
+test "left recursion check visits every rule once" {
+    const gpa = std.testing.allocator;
+    // 40 layers of two rules, each starting with either rule of the next layer:
+    // 2^40 paths, no cycle.
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    for (0..40) |i| {
+        for ("ab") |c| try src.print(gpa, "{c}{d} ::= a{d} | b{d}\n", .{ c, i, i + 1, i + 1 });
+    }
+    const layers = src.items.len;
+    try src.appendSlice(gpa, "a40 ::= \"x\"\nb40 ::= \"y\"\n");
+    var layered = try parseEbnf(gpa, src.items);
+    defer layered.deinit();
+    try layered.checkLeftRecursion();
+
+    // The same with a way back from the last layer to the first.
+    src.shrinkRetainingCapacity(layers);
+    try src.appendSlice(gpa, "a40 ::= \"x\"\nb40 ::= [\"y\"] a0\n");
+    var cyclic = try parseEbnf(gpa, src.items);
+    defer cyclic.deinit();
+    try std.testing.expectError(Error.LeftRecursion, cyclic.checkLeftRecursion());
+
+    // A rule met twice without a cycle, and recursion that is not leading.
+    var fine = try parseEbnf(gpa, "a ::= b c | c\nb ::= c\nc ::= \"x\" a | \"y\"");
+    defer fine.deinit();
+    try fine.checkLeftRecursion();
+}
+
+test "left recursion check handles a long chain of rules" {
+    const gpa = std.testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    const length = 5000;
+    for (0..length) |i| try src.print(gpa, "r{d} ::= r{d}\n", .{ i, i + 1 });
+    try src.print(gpa, "r{d} ::= \"x\"\n", .{length});
+    var astv = try parseEbnf(gpa, src.items);
+    defer astv.deinit();
+    try astv.checkLeftRecursion();
+}
+
+test "nullable rules" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { []const u8, bool }{
+        .{ "a ::= \"\"", true },
+        .{ "a ::= \"x\"", false },
+        .{ "a ::= [\"x\"] {\"y\"}", true },
+        .{ "a ::= [\"x\"] \"y\"", false },
+        .{ "a ::= \"x\" | b b\nb ::= c | \"y\"\nc ::= \"\"", true },
+        .{ "a ::= b \"x\" | c\nb ::= \"\"\nc ::= \"y\" b", false },
+        .{ "a ::= b c\nb ::= \"x\" | d\nc ::= d d | \"y\"\nd ::= \"\"", true },
+        .{ "a ::= a", false },
+        .{ "a ::= b\nb ::= a | \"\"", true },
+        .{ "a ::= \"\" | \"\" | b b\nb ::= a a", true },
+    };
+    for (cases) |case| {
+        var astv = try parseEbnf(gpa, case[0]);
+        defer astv.deinit();
+        var nulls = try astv.nullableSet(gpa);
+        defer nulls.deinit();
+        try std.testing.expectEqual(case[1], nulls.get("a").?);
+    }
+}
+
+test "nullable rules are found in linear time" {
+    const gpa = std.testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    // Each rule depends on the next, and the first one on all of them.
+    const length = 5000;
+    try src.appendSlice(gpa, "all ::= r0");
+    for (1..length) |i| try src.print(gpa, " r{d}", .{i});
+    for (0..length) |i| try src.print(gpa, "\nr{d} ::= r{d}", .{ i, i + 1 });
+    try src.print(gpa, "\nr{d} ::= \"\"\n", .{length});
+    var astv = try parseEbnf(gpa, src.items);
+    defer astv.deinit();
+
+    var nulls = try astv.nullableSet(gpa);
+    defer nulls.deinit();
+    try std.testing.expect(nulls.get("all").?);
+    try std.testing.expect(nulls.get("r0").?);
+}
+
+test "default nesting limits fit the stack of a thread" {
+    // Half of the usual 8 MiB of a main thread, a quarter of what `std.Thread`
+    // takes by default.
+    const config = std.Thread.SpawnConfig{ .stack_size = 4 * 1024 * 1024 };
+    const gpa = std.testing.allocator;
+    var failure: ?anyerror = null;
+    const thread = try std.Thread.spawn(config, reachNestingLimits, .{ gpa, &failure });
+    thread.join();
+    if (failure) |err| return err;
+}
+
+fn reachNestingLimits(gpa: std.mem.Allocator, failure: *?anyerror) void {
+    expectNestingLimits(gpa) catch |err| {
+        failure.* = err;
+    };
+}
+
+fn expectNestingLimits(gpa: std.mem.Allocator) !void {
+    // Through every kind of expression that nests.
+    var loops = try parseEbnf(gpa, "a ::= {[\"y\" | a \"x\"]}");
+    defer loops.deinit();
+    try std.testing.expectError(Error.NestingTooDeep, recognize(gpa, &loops, "a", "x"));
+
+    var g = try bnf.parse(gpa, "<s> ::=\n    { [ X | <s> Y ] }...\n");
+    defer g.deinit();
+    // Pick the recursive alternative wherever there is a choice.
+    const bytes = [_]u8{1} ** 8192;
+    var cs = bnf.gen.ChoiceSource{ .bytes = .{ .data = &bytes } };
+    try std.testing.expectError(error.NestingTooDeep, bnf.gen.generate(gpa, &g, .{ .start = "s", .max_depth = 100_000 }, &cs));
+}
+
+test "parser frees everything on a lexical error after a literal" {
+    try std.testing.expectError(Error.SyntaxError, parseEbnf(std.testing.allocator, "a ::= \"x\" \"y\" $"));
+}
+
+fn parseAndGenerate(gpa: std.mem.Allocator, src: []const u8, opts: ParseOptions, backend: GenBackend) !void {
+    var astv = try parseEbnfOpts(gpa, src, opts);
+    defer astv.deinit();
+    var gen = try generateZig(gpa, &astv, .{ .backend = backend, .start_rule = "a", .emit_cli_demo = true });
+    gen.deinit(gpa);
+}
+
+test "parser and generator free everything when memory runs out" {
+    const src = "a ::= \"x\" [b | \"x\"] {\"y\" (\"z\")} | \"\"\nb ::= \"+\" {\"p\" | \"q\"}";
+    const undefined_rule = src ++ " c";
+    for ([_]GenBackend{ .RecursiveDescent, .Stub }) |backend| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, parseAndGenerate, .{ src, .{}, backend });
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, parseAndGenerate, .{ undefined_rule, .{ .permissive = true }, backend });
+    }
 }
 
 test {

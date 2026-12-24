@@ -11,6 +11,7 @@ pub fn parse(alloc: std.mem.Allocator, src: []const u8) !ast.AST {
 
 pub fn parseWithOpts(alloc: std.mem.Allocator, src: []const u8, opts: lib.ParseOptions) !ast.AST {
     var lx = lex.Lexer.init(alloc, src);
+    defer lx.deinit();
     lx.permissive = opts.permissive;
 
     // Arena for all Expr and slice allocations to simplify cleanup.
@@ -48,19 +49,21 @@ pub fn parseWithOpts(alloc: std.mem.Allocator, src: []const u8, opts: lib.ParseO
 
     // Tokenize entire stream once so we can attach literal values, then parse.
     while (true) {
+        // Room for the literal first, so that it has an owner once it exists.
+        try literals.ensureUnusedCapacity(alloc, 1);
+        try literal_set.ensureUnusedCapacity(1);
         const t = try lx.next();
         // Capture literal buffers (value) for later freeing. The lexer allocates a slice for every literal token.
         if (t.kind == .Literal) {
             // Store only first occurrence of an interned literal; duplicates share pointer.
             if (!literal_set.contains(t.value)) {
-                try literal_set.put(t.value, {});
-                try literals.append(alloc, t.value);
+                literal_set.putAssumeCapacity(t.value, {});
+                literals.appendAssumeCapacity(t.value);
             }
         }
         try toks.append(alloc, t);
         if (t.kind == .Eof) break;
     }
-    lx.deinit();
     // literal_set will be cleaned up by errdefer cancellation below after ownership transfer.
 
     var i: usize = 0;
@@ -89,7 +92,7 @@ pub fn parseWithOpts(alloc: std.mem.Allocator, src: []const u8, opts: lib.ParseO
     while (peek(toks.items, i).kind != .Eof) {
         const id = try expect.take(toks.items, &i, .Ident);
         if (!(expect.maybe(toks.items, &i, .Assign))) return Error.SyntaxError;
-        const expr_ref = try parseRhs(aalloc, toks.items, &i, &ident_occurs, alloc);
+        const expr_ref = try parseRhs(aalloc, toks.items, &i, &ident_occurs, alloc, opts.max_depth);
         try rules.append(alloc, .{ .name = id.lexeme, .expr = expr_ref, .span = id.span });
     }
 
@@ -101,11 +104,14 @@ pub fn parseWithOpts(alloc: std.mem.Allocator, src: []const u8, opts: lib.ParseO
     }
     ident_occurs.deinit(alloc); // free temp list backing buffer
     ident_occurs_active = false; // prevent double-free via errdefer
+    const rules_slice = try rules.toOwnedSlice(alloc);
+    errdefer if (!arena_cancel) alloc.free(rules_slice);
+    const literals_slice = try literals.toOwnedSlice(alloc);
     var ast_out = ast.AST{
         .alloc = alloc,
         .src = src,
-        .rules = try rules.toOwnedSlice(alloc),
-        .literals = try literals.toOwnedSlice(alloc),
+        .rules = rules_slice,
+        .literals = literals_slice,
         .arena = arena_ptr,
         .idents = idents_slice,
     };
@@ -140,7 +146,6 @@ pub fn parseWithOpts(alloc: std.mem.Allocator, src: []const u8, opts: lib.ParseO
             var tmp_rules: std.ArrayList(ast.Rule) = .empty;
             defer tmp_rules.deinit(alloc); // converted to slice later
             try tmp_rules.appendSlice(alloc, ast_out.rules);
-            alloc.free(ast_out.rules);
             var it = undef.iterator();
             while (it.next()) |e| {
                 const nm = e.key_ptr.*;
@@ -152,7 +157,9 @@ pub fn parseWithOpts(alloc: std.mem.Allocator, src: []const u8, opts: lib.ParseO
                 sp.line = 0;
                 try tmp_rules.append(alloc, .{ .name = nm, .expr = expr_node, .span = sp });
             }
-            ast_out.rules = try tmp_rules.toOwnedSlice(alloc);
+            const with_stubs = try tmp_rules.toOwnedSlice(alloc);
+            alloc.free(ast_out.rules);
+            ast_out.rules = with_stubs;
         }
     }
 
@@ -172,12 +179,13 @@ inline fn isRuleStart(ts: []const lex.Tok, idx: usize) bool {
     return idx + 1 < ts.len and ts[idx].kind == .Ident and ts[idx + 1].kind == .Assign;
 }
 
-fn parseRhs(alloc: std.mem.Allocator, ts: []lex.Tok, i: *usize, idents: *std.ArrayList(ast.AST.IdentOccur), idents_alloc: std.mem.Allocator) (Error || std.mem.Allocator.Error)!ast.ExprRef {
+/// `depth` is how many more brackets may be opened inside this expression.
+fn parseRhs(alloc: std.mem.Allocator, ts: []lex.Tok, i: *usize, idents: *std.ArrayList(ast.AST.IdentOccur), idents_alloc: std.mem.Allocator, depth: usize) (Error || std.mem.Allocator.Error)!ast.ExprRef {
     var alts: std.ArrayList(ast.ExprRef) = .empty;
     errdefer alts.deinit(alloc);
 
     while (true) {
-        const seq = try parseSequence(alloc, ts, i, idents, idents_alloc);
+        const seq = try parseSequence(alloc, ts, i, idents, idents_alloc, depth);
         try alts.append(alloc, seq);
         if (ts[i.*].kind == .Pipe) {
             i.* += 1;
@@ -197,7 +205,7 @@ fn parseRhs(alloc: std.mem.Allocator, ts: []lex.Tok, i: *usize, idents: *std.Arr
     return node;
 }
 
-fn parseSequence(alloc: std.mem.Allocator, ts: []lex.Tok, i: *usize, idents: *std.ArrayList(ast.AST.IdentOccur), idents_alloc: std.mem.Allocator) (Error || std.mem.Allocator.Error)!ast.ExprRef {
+fn parseSequence(alloc: std.mem.Allocator, ts: []lex.Tok, i: *usize, idents: *std.ArrayList(ast.AST.IdentOccur), idents_alloc: std.mem.Allocator, depth: usize) (Error || std.mem.Allocator.Error)!ast.ExprRef {
     var items: std.ArrayList(ast.ExprRef) = .empty;
     errdefer items.deinit(alloc);
 
@@ -211,7 +219,7 @@ fn parseSequence(alloc: std.mem.Allocator, ts: []lex.Tok, i: *usize, idents: *st
             .Literal, .LBracket, .LBrace => {},
             else => break,
         }
-        const term = try parseTerm(alloc, ts, i, idents, idents_alloc);
+        const term = try parseTerm(alloc, ts, i, idents, idents_alloc, depth);
         try items.append(alloc, term);
     }
 
@@ -231,7 +239,7 @@ fn parseSequence(alloc: std.mem.Allocator, ts: []lex.Tok, i: *usize, idents: *st
     return node;
 }
 
-fn parseTerm(alloc: std.mem.Allocator, ts: []lex.Tok, i: *usize, idents: *std.ArrayList(ast.AST.IdentOccur), idents_alloc: std.mem.Allocator) (Error || std.mem.Allocator.Error)!ast.ExprRef {
+fn parseTerm(alloc: std.mem.Allocator, ts: []lex.Tok, i: *usize, idents: *std.ArrayList(ast.AST.IdentOccur), idents_alloc: std.mem.Allocator, depth: usize) (Error || std.mem.Allocator.Error)!ast.ExprRef {
     const t = ts[i.*];
     switch (t.kind) {
         .Ident => {
@@ -249,8 +257,9 @@ fn parseTerm(alloc: std.mem.Allocator, ts: []lex.Tok, i: *usize, idents: *std.Ar
             return node;
         },
         .LBracket => {
+            if (depth == 0) return Error.NestingTooDeep;
             i.* += 1;
-            const inner = parseRhs(alloc, ts, i, idents, idents_alloc) catch |e| {
+            const inner = parseRhs(alloc, ts, i, idents, idents_alloc, depth - 1) catch |e| {
                 return e; // nothing allocated yet to free
             };
             if (ts[i.*].kind != .RBracket) return Error.SyntaxError;
@@ -260,8 +269,9 @@ fn parseTerm(alloc: std.mem.Allocator, ts: []lex.Tok, i: *usize, idents: *std.Ar
             return node;
         },
         .LBrace => {
+            if (depth == 0) return Error.NestingTooDeep;
             i.* += 1;
-            const inner = parseRhs(alloc, ts, i, idents, idents_alloc) catch |e| {
+            const inner = parseRhs(alloc, ts, i, idents, idents_alloc, depth - 1) catch |e| {
                 return e;
             };
             if (ts[i.*].kind != .RBrace) return Error.SyntaxError;

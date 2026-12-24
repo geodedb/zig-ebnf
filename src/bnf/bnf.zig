@@ -18,7 +18,13 @@ pub const Node = union(enum) {
     literal: []const u8,
 };
 
-pub const ParseError = error{ SyntaxError, DuplicateRule, OutOfMemory };
+pub const ParseError = error{ SyntaxError, DuplicateRule, NestingTooDeep, OutOfMemory };
+
+pub const ParseOptions = struct {
+    /// Brackets that may be open at once; more give `error.NestingTooDeep`.
+    /// Parsing and all walks over the grammar recurse once per level.
+    max_depth: usize = 256,
+};
 
 pub const Grammar = struct {
     arena: std.heap.ArenaAllocator,
@@ -134,6 +140,10 @@ fn deepCopy(a: std.mem.Allocator, n: *const Node) std.mem.Allocator.Error!*Node 
 }
 
 pub fn parse(gpa: std.mem.Allocator, src: []const u8) ParseError!Grammar {
+    return parseWithOptions(gpa, src, .{});
+}
+
+pub fn parseWithOptions(gpa: std.mem.Allocator, src: []const u8, opts: ParseOptions) ParseError!Grammar {
     var g = Grammar{
         .arena = std.heap.ArenaAllocator.init(gpa),
         .rules = .empty,
@@ -175,7 +185,7 @@ pub fn parse(gpa: std.mem.Allocator, src: []const u8) ParseError!Grammar {
         } else src.len;
         const body = src[@min(h.body_start, src.len)..body_end];
         const name = try a.dupe(u8, h.name);
-        const node = try parseBody(a, body, &names);
+        const node = try parseBody(a, body, &names, opts.max_depth);
         const gop = try g.rules.getOrPut(a, name);
         if (gop.found_existing) return error.DuplicateRule;
         gop.value_ptr.* = node;
@@ -194,7 +204,7 @@ fn headerName(line: []const u8) ?[]const u8 {
     return line[1..close];
 }
 
-fn parseBody(a: std.mem.Allocator, body: []const u8, names: *const NameSet) ParseError!*Node {
+fn parseBody(a: std.mem.Allocator, body: []const u8, names: *const NameSet, max_depth: usize) ParseError!*Node {
     // Single-char special case: strip newlines and a leading 4-space indent per
     // line; if exactly one char remains, it's a char-literal terminal.
     if (singleCharBody(body)) |c| {
@@ -210,7 +220,7 @@ fn parseBody(a: std.mem.Allocator, body: []const u8, names: *const NameSet) Pars
         n.* = .{ .literal = try a.dupe(u8, s) };
         return n;
     }
-    var p = BodyParser{ .a = a, .src = body, .i = 0 };
+    var p = BodyParser{ .a = a, .src = body, .i = 0, .depth = max_depth };
     const node = try p.parseChoice();
     p.skipWs();
     if (p.i != p.src.len) return error.SyntaxError;
@@ -294,6 +304,8 @@ const BodyParser = struct {
     a: std.mem.Allocator,
     src: []const u8,
     i: usize,
+    /// Brackets that may still be opened here.
+    depth: usize,
 
     fn skipWs(self: *BodyParser) void {
         while (self.i < self.src.len) : (self.i += 1) {
@@ -329,6 +341,14 @@ const BodyParser = struct {
         return n;
     }
 
+    /// The inside of a bracket.
+    fn parseNested(self: *BodyParser) ParseError!*Node {
+        if (self.depth == 0) return error.NestingTooDeep;
+        self.depth -= 1;
+        defer self.depth += 1;
+        return self.parseChoice();
+    }
+
     fn parseSeq(self: *BodyParser) ParseError!*Node {
         var elems: std.ArrayListUnmanaged(*Node) = .empty;
         while (try self.parseElement()) |e| try elems.append(self.a, e);
@@ -360,13 +380,13 @@ const BodyParser = struct {
             },
             '[' => {
                 self.i += 1;
-                const inner = try self.parseChoice();
+                const inner = try self.parseNested();
                 try self.expect(']');
                 node = try self.mk(.{ .opt = inner });
             },
             '{' => {
                 self.i += 1;
-                const inner = try self.parseChoice();
+                const inner = try self.parseNested();
                 try self.expect('}');
                 node = try self.mk(.{ .group = inner });
             },
@@ -457,6 +477,38 @@ test "bnf: parses simple production with alternation and optional" {
     try std.testing.expect(rb.seq[1].* == .opt);
 }
 
+test "bnf: nesting is limited" {
+    const gpa = std.testing.allocator;
+    for ([_][2][]const u8{ .{ "[ ", "] " }, .{ "{ ", "} " } }) |brackets| {
+        var src: std.ArrayListUnmanaged(u8) = .empty;
+        defer src.deinit(gpa);
+        for ([_]usize{ 3, 4, 100_000 }) |depth| {
+            src.clearRetainingCapacity();
+            try src.appendSlice(gpa, "<a> ::=\n    ");
+            for (0..depth) |_| try src.appendSlice(gpa, brackets[0]);
+            try src.appendSlice(gpa, "X ");
+            for (0..depth) |_| try src.appendSlice(gpa, brackets[1]);
+            if (depth <= 3) {
+                var g = try parseWithOptions(gpa, src.items, .{ .max_depth = 3 });
+                g.deinit();
+            } else {
+                try std.testing.expectError(error.NestingTooDeep, parseWithOptions(gpa, src.items, .{ .max_depth = 3 }));
+            }
+        }
+        // The default limit holds as well, and siblings do not add up.
+        try std.testing.expectError(error.NestingTooDeep, parse(gpa, src.items));
+        src.clearRetainingCapacity();
+        try src.appendSlice(gpa, "<a> ::=\n    ");
+        for (0..1000) |_| {
+            try src.appendSlice(gpa, brackets[0]);
+            try src.appendSlice(gpa, "X ");
+            try src.appendSlice(gpa, brackets[1]);
+        }
+        var g = try parse(gpa, src.items);
+        g.deinit();
+    }
+}
+
 test "bnf: grouping, repetition, nested" {
     const src =
         \\<list> ::=
@@ -490,8 +542,7 @@ test "bnf: single-char productions incl structural chars and space" {
         \\    [
         \\
         \\<space> ::=
-        \\     
-    ;
+    ++ "\n     ";
     var g = try parse(std.testing.allocator, src);
     defer g.deinit();
     try std.testing.expectEqual(@as(u8, '|'), g.find("vertical bar").?.char);
@@ -520,7 +571,7 @@ test "bnf: blank line inside body does not split production" {
     const src =
         \\<words> ::=
         \\    ASIN
-        \\    
+    ++ "\n    \n" ++
         \\  | AT
     ;
     var g = try parse(std.testing.allocator, src);

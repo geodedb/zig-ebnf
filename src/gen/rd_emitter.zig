@@ -1,5 +1,7 @@
 const std = @import("std");
 const ast = @import("../ebnf/ast.zig");
+const emitter = @import("emitter.zig");
+const fmtString = std.zig.fmtString;
 
 // Small writer wrapper so we can pass (buffer, allocator) together to emit helpers.
 const Writer = struct {
@@ -32,15 +34,15 @@ pub fn emitRecursiveDescent(alloc: std.mem.Allocator, grammar: *const ast.AST, s
 
     var inline_counter: usize = 0;
     for (grammar.rules) |r| {
-        try w.print("fn rule_{s}(c: *Cursor) bool ", .{r.name});
+        try w.print("fn {f}(c: *Cursor) bool ", .{emitter.ruleFn(r.name)});
         try w.writeAll("{\n");
         try emitRuleBody(w, r.expr, 1, &inline_counter);
         try w.writeAll("}\n\n");
     }
     // Final recognizer: avoid braces in format strings by splitting pieces
-    try w.print("pub fn recognize_{s}(input: []const u8) !void ", .{start_rule});
+    try w.print("pub fn {f}(input: []const u8) !void ", .{emitter.recognizeFn(start_rule)});
     try w.writeAll("{ var c = Cursor{ .buf = input }; ");
-    try w.print("if (!rule_{s}(&c)) return RecognizerError.Unexpected; ", .{start_rule});
+    try w.print("if (!{f}(&c)) return RecognizerError.Unexpected; ", .{emitter.ruleFn(start_rule)});
     try w.writeAll("if (!c.atEnd()) return RecognizerError.Trailing; }\n");
     return buf.toOwnedSlice(alloc);
 }
@@ -53,11 +55,11 @@ fn emitRuleBody(w: *Writer, e: ast.ExprRef, level: usize, counter: *usize) !void
         },
         .literal => |lit| {
             try indent(w, level);
-            try w.print("return matchLit(c, \"{s}\");\n", .{lit});
+            try w.print("return matchLit(c, \"{f}\");\n", .{fmtString(lit)});
         },
         .ident => |nm| {
             try indent(w, level);
-            try w.print("return rule_{s}(c);\n", .{nm});
+            try w.print("return {f}(c);\n", .{emitter.ruleFn(nm)});
         },
         .seq => |items| try emitSeq(w, items, level, counter),
         .choice => |alts| try emitChoice(w, alts, level, counter),
@@ -133,94 +135,94 @@ fn emitRepStmt(w: *Writer, sub: ast.ExprRef, level: usize, counter: *usize) !voi
     try w.writeAll(") { c.restore(m1); break; } }\n");
 }
 
-fn emitInlineExpr(w: *Writer, e: ast.ExprRef, counter: *usize) !void {
+fn emitInlineExpr(w: *Writer, e: ast.ExprRef, counter: *usize) std.mem.Allocator.Error!void {
     switch (e.*) {
         .empty => try w.writeAll("true"),
-        .literal => |lit| try w.print("matchLit(c, \"{s}\")", .{lit}),
-        .ident => |nm| try w.print("rule_{s}(c)", .{nm}),
-        .seq => |items| inlineSeq(w, items, counter),
-        .choice => |alts| inlineChoice(w, alts, counter),
-        .opt => |sub| inlineOpt(w, sub, counter),
-        .rep => |sub| inlineRep(w, sub, counter),
+        .literal => |lit| try w.print("matchLit(c, \"{f}\")", .{fmtString(lit)}),
+        .ident => |nm| try w.print("{f}(c)", .{emitter.ruleFn(nm)}),
+        .seq => |items| try inlineSeq(w, items, counter),
+        .choice => |alts| try inlineChoice(w, alts, counter),
+        .opt => |sub| try inlineOpt(w, sub, counter),
+        .rep => |sub| try inlineRep(w, sub, counter),
     }
 }
 
-fn inlineSeq(w: *Writer, items: []ast.ExprRef, counter: *usize) void {
+fn inlineSeq(w: *Writer, items: []ast.ExprRef, counter: *usize) std.mem.Allocator.Error!void {
     const id = counter.*;
     counter.* += 1;
-    w.writeAll("(blk") catch return;
-    w.print("{d}", .{id}) catch return;
-    w.writeAll(": { const sv") catch return;
-    w.print("{d}", .{id}) catch return;
-    w.writeAll(" = c.save();") catch return;
+    try w.writeAll("(blk");
+    try w.print("{d}", .{id});
+    try w.writeAll(": { const sv");
+    try w.print("{d}", .{id});
+    try w.writeAll(" = c.save();");
     for (items) |it| {
-        w.writeAll(" if (!") catch return;
-        emitInlineExpr(w, it, counter) catch return;
-        w.writeAll(") { c.restore(sv") catch return;
-        w.print("{d}", .{id}) catch return;
-        w.writeAll("); break :blk") catch return;
-        w.print("{d}", .{id}) catch return;
-        w.writeAll(" false; }") catch return;
+        try w.writeAll(" if (!");
+        try emitInlineExpr(w, it, counter);
+        try w.writeAll(") { c.restore(sv");
+        try w.print("{d}", .{id});
+        try w.writeAll("); break :blk");
+        try w.print("{d}", .{id});
+        try w.writeAll(" false; }");
     }
-    w.writeAll(" break :blk") catch return;
-    w.print("{d}", .{id}) catch return;
-    w.writeAll(" true; })") catch return;
+    try w.writeAll(" break :blk");
+    try w.print("{d}", .{id});
+    try w.writeAll(" true; })");
 }
 
-fn inlineChoice(w: *Writer, alts: []ast.ExprRef, counter: *usize) void {
+fn inlineChoice(w: *Writer, alts: []ast.ExprRef, counter: *usize) std.mem.Allocator.Error!void {
     const id = counter.*;
     counter.* += 1;
-    w.writeAll("(blk") catch return;
-    w.print("{d}", .{id}) catch return;
-    w.writeAll(": { const sv") catch return;
-    w.print("{d}", .{id}) catch return;
-    w.writeAll(" = c.save();") catch return;
+    try w.writeAll("(blk");
+    try w.print("{d}", .{id});
+    try w.writeAll(": { const sv");
+    try w.print("{d}", .{id});
+    try w.writeAll(" = c.save();");
     var i: usize = 0;
     while (i < alts.len) : (i += 1) {
         if (i > 0) {
-            w.writeAll(" c.restore(sv") catch return;
-            w.print("{d}", .{id}) catch return;
-            w.writeAll(");") catch return;
+            try w.writeAll(" c.restore(sv");
+            try w.print("{d}", .{id});
+            try w.writeAll(");");
         }
-        w.writeAll(" if (") catch return;
-        emitInlineExpr(w, alts[i], counter) catch return;
-        w.writeAll(") break :blk") catch return;
-        w.print("{d}", .{id}) catch return;
-        w.writeAll(" true;") catch return;
+        try w.writeAll(" if (");
+        try emitInlineExpr(w, alts[i], counter);
+        try w.writeAll(") break :blk");
+        try w.print("{d}", .{id});
+        try w.writeAll(" true;");
     }
-    w.writeAll(" break :blk") catch return;
-    w.print("{d}", .{id}) catch return;
-    w.writeAll(" false; })") catch return;
+    try w.writeAll(" break :blk");
+    try w.print("{d}", .{id});
+    try w.writeAll(" false; })");
 }
 
-fn inlineOpt(w: *Writer, sub: ast.ExprRef, counter: *usize) void {
+fn inlineOpt(w: *Writer, sub: ast.ExprRef, counter: *usize) std.mem.Allocator.Error!void {
     const id = counter.*;
     counter.* += 1;
-    w.writeAll("(blk") catch return;
-    w.print("{d}", .{id}) catch return;
-    w.writeAll(": { const sv") catch return;
-    w.print("{d}", .{id}) catch return;
-    w.writeAll(" = c.save(); if (!") catch return;
-    emitInlineExpr(w, sub, counter) catch return;
-    w.writeAll(") c.restore(sv") catch return;
-    w.print("{d}", .{id}) catch return;
-    w.writeAll("); break :blk") catch return;
-    w.print("{d}", .{id}) catch return;
-    w.writeAll(" true; })") catch return;
+    try w.writeAll("(blk");
+    try w.print("{d}", .{id});
+    try w.writeAll(": { const sv");
+    try w.print("{d}", .{id});
+    try w.writeAll(" = c.save(); if (!");
+    try emitInlineExpr(w, sub, counter);
+    try w.writeAll(") c.restore(sv");
+    try w.print("{d}", .{id});
+    try w.writeAll("); break :blk");
+    try w.print("{d}", .{id});
+    try w.writeAll(" true; })");
 }
 
-fn inlineRep(w: *Writer, sub: ast.ExprRef, counter: *usize) void {
+fn inlineRep(w: *Writer, sub: ast.ExprRef, counter: *usize) std.mem.Allocator.Error!void {
     const id = counter.*;
     counter.* += 1;
-    w.writeAll("(blk") catch return;
-    w.print("{d}", .{id}) catch return;
-    w.writeAll(": { while (true) { const sv") catch return;
-    w.print("{d}", .{id}) catch return;
-    w.writeAll(" = c.save(); if (!") catch return;
-    emitInlineExpr(w, sub, counter) catch return;
-    w.writeAll(") { c.restore(sv") catch return;
-    w.print("{d}", .{id}) catch return;
-    w.writeAll("); break; } } break :blk") catch return;
-    w.print("{d}", .{id}) catch return;
-    w.writeAll(" true; })") catch return;
+    try w.writeAll("(blk");
+    try w.print("{d}", .{id});
+    try w.writeAll(": { while (true) { const sv");
+    try w.print("{d}", .{id});
+    try w.writeAll(" = c.save(); if (!");
+    try emitInlineExpr(w, sub, counter);
+    try w.writeAll(") { c.restore(sv");
+    try w.print("{d}", .{id});
+    try w.writeAll("); break; } } break :blk");
+    try w.print("{d}", .{id});
+    try w.writeAll(" true; })");
 }

@@ -42,6 +42,47 @@ pub fn deinitPool() void {
 }
 
 // ============================================================================
+// Batch Execution
+// ============================================================================
+
+const MAX_CHUNKS = 64;
+
+/// Run `process` on every chunk, on the pool as far as it takes them.
+///
+/// The pool may accept none or only the first part of a batch, and it drops
+/// waiting tasks when it is cancelled. Whatever did not run there runs in the
+/// calling thread, so on return every chunk has been processed exactly once.
+fn runBatch(comptime Chunk: type, pool: *tp.ThreadPool, chunks: []Chunk) void {
+    const Tracked = struct {
+        chunk: *Chunk,
+        done: bool = false,
+
+        fn run(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.chunk.process();
+            self.done = true;
+        }
+    };
+    std.debug.assert(chunks.len <= MAX_CHUNKS);
+    var tracked: [MAX_CHUNKS]Tracked = undefined;
+    var batch: [MAX_CHUNKS]tp.BatchTask = undefined;
+    for (chunks, tracked[0..chunks.len], batch[0..chunks.len]) |*chunk, *t, *task| {
+        t.* = .{ .chunk = chunk };
+        task.* = .{ .task_fn = Tracked.run, .ctx = t };
+    }
+
+    // Not `pool.waitGroup()`, which asserts that the pool still runs.
+    var wg: tp.WaitGroup = .{};
+    // After an error the pool has taken no task.
+    _ = pool.submitBatch(batch[0..chunks.len], .{ .wait_group = &wg }) catch {};
+    wg.wait();
+
+    for (tracked[0..chunks.len]) |*t| {
+        if (!t.done) t.chunk.process();
+    }
+}
+
+// ============================================================================
 // Parallel Rule Processing
 // ============================================================================
 
@@ -51,13 +92,8 @@ fn RuleChunk(comptime T: type) type {
         results: []bool,
         valid_count: usize,
         validate_fn: *const fn (T) bool,
-    };
-}
 
-fn ruleChunkTask(comptime T: type) *const fn (*anyopaque, *tp.TaskContext) void {
-    return struct {
-        fn run(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
-            const chunk: *RuleChunk(T) = @ptrCast(@alignCast(ctx_ptr));
+        fn process(chunk: *@This()) void {
             var count: usize = 0;
             for (chunk.rules, 0..) |rule, i| {
                 chunk.results[i] = chunk.validate_fn(rule);
@@ -65,10 +101,8 @@ fn ruleChunkTask(comptime T: type) *const fn (*anyopaque, *tp.TaskContext) void 
             }
             chunk.valid_count = count;
         }
-    }.run;
+    };
 }
-
-const MAX_CHUNKS = 64;
 
 /// Process grammar rules in parallel (e.g., for validation)
 pub fn parallelProcessRules(
@@ -94,7 +128,6 @@ pub fn parallelProcessRules(
     const chunk_size = @max(THRESHOLD, std.math.divCeil(usize, rules.len, MAX_CHUNKS) catch unreachable);
 
     var chunks: [MAX_CHUNKS]RuleChunk(T) = undefined;
-    var batch: [MAX_CHUNKS]tp.BatchTask = undefined;
     var n: usize = 0;
     var i: usize = 0;
 
@@ -106,21 +139,11 @@ pub fn parallelProcessRules(
             .valid_count = 0,
             .validate_fn = &validateFn,
         };
-        batch[n] = .{ .task_fn = ruleChunkTask(T), .ctx = @ptrCast(&chunks[n]) };
         n += 1;
         i = end;
     }
 
-    var wg = pool.waitGroup();
-    _ = pool.submitBatch(batch[0..n], .{ .wait_group = &wg }) catch {
-        var valid_count: usize = 0;
-        for (rules, 0..) |rule, j| {
-            results[j] = validateFn(rule);
-            if (results[j]) valid_count += 1;
-        }
-        return valid_count;
-    };
-    wg.wait();
+    runBatch(RuleChunk(T), pool, chunks[0..n]);
 
     var total: usize = 0;
     for (chunks[0..n]) |chunk| total += chunk.valid_count;
@@ -136,20 +159,15 @@ fn CountChunk(comptime T: type) type {
         items: []const T,
         count: usize,
         predicate_fn: *const fn (T) bool,
-    };
-}
 
-fn countChunkTask(comptime T: type) *const fn (*anyopaque, *tp.TaskContext) void {
-    return struct {
-        fn run(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
-            const chunk: *CountChunk(T) = @ptrCast(@alignCast(ctx_ptr));
+        fn process(chunk: *@This()) void {
             var c: usize = 0;
             for (chunk.items) |item| {
                 if (chunk.predicate_fn(item)) c += 1;
             }
             chunk.count = c;
         }
-    }.run;
+    };
 }
 
 /// Parallel count of unique items
@@ -172,7 +190,6 @@ pub fn parallelCount(
     const chunk_size = @max(THRESHOLD, std.math.divCeil(usize, items.len, MAX_CHUNKS) catch unreachable);
 
     var chunks: [MAX_CHUNKS]CountChunk(T) = undefined;
-    var batch: [MAX_CHUNKS]tp.BatchTask = undefined;
     var n: usize = 0;
     var i: usize = 0;
 
@@ -183,20 +200,11 @@ pub fn parallelCount(
             .count = 0,
             .predicate_fn = &predicate,
         };
-        batch[n] = .{ .task_fn = countChunkTask(T), .ctx = @ptrCast(&chunks[n]) };
         n += 1;
         i = end;
     }
 
-    var wg = pool.waitGroup();
-    _ = pool.submitBatch(batch[0..n], .{ .wait_group = &wg }) catch {
-        var count: usize = 0;
-        for (items) |item| {
-            if (predicate(item)) count += 1;
-        }
-        return count;
-    };
-    wg.wait();
+    runBatch(CountChunk(T), pool, chunks[0..n]);
 
     var total: usize = 0;
     for (chunks[0..n]) |chunk| total += chunk.count;
@@ -215,22 +223,33 @@ test "parallel count" {
     try std.testing.expectEqual(@as(usize, 5), count);
 }
 
+fn acceptAll(_: usize) bool {
+    return true;
+}
+
+fn expectAllProcessed(length: usize) !void {
+    const items = try std.testing.allocator.alloc(usize, length);
+    defer std.testing.allocator.free(items);
+    @memset(items, 1);
+    const results = try std.testing.allocator.alloc(bool, length);
+    defer std.testing.allocator.free(results);
+    @memset(results, false);
+    try std.testing.expectEqual(length, parallelProcessRules(usize, items, results, acceptAll));
+    for (results) |result| try std.testing.expect(result);
+    try std.testing.expectEqual(length, parallelCount(usize, items, acceptAll));
+}
+
 test "parallel operations process all tail elements across chunk boundaries" {
     defer deinitPool();
-    const accept = struct {
-        fn call(_: usize) bool {
-            return true;
-        }
-    }.call;
     for ([_]usize{ 7, 8, 63, 64, 65, 511, 512, 513, 1000, 4097 }) |length| {
-        const items = try std.testing.allocator.alloc(usize, length);
-        defer std.testing.allocator.free(items);
-        @memset(items, 1);
-        const results = try std.testing.allocator.alloc(bool, length);
-        defer std.testing.allocator.free(results);
-        @memset(results, false);
-        try std.testing.expectEqual(length, parallelProcessRules(usize, items, results, accept));
-        for (results) |result| try std.testing.expect(result);
-        try std.testing.expectEqual(length, parallelCount(usize, items, accept));
+        try expectAllProcessed(length);
     }
+}
+
+test "parallel operations finish in the calling thread when the pool is shut down" {
+    if (!build_options.enable_tp) return error.SkipZigTest;
+
+    defer deinitPool();
+    try getPool().shutdown(.drain, null);
+    for ([_]usize{ 8, 64, 1000, 4097 }) |length| try expectAllProcessed(length);
 }

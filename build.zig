@@ -75,6 +75,21 @@ pub fn build(b: *std.Build) void {
     const parallel_tests = b.addTest(.{ .root_module = parallel_mod });
     test_step.dependOn(&b.addRunArtifact(parallel_tests).step);
 
+    // The exit code of `recognize` tells scripts whether the input was accepted.
+    const recognize_cases = [_]struct { input: []const u8, message: []const u8, exit_code: u8 }{
+        .{ .input = "+142", .message = "ACCEPT", .exit_code = 0 },
+        .{ .input = "x1", .message = "Unexpected", .exit_code = 1 },
+        .{ .input = "15-", .message = "Trailing input", .exit_code = 1 },
+    };
+    for (recognize_cases) |case| {
+        const run = b.addRunArtifact(exe);
+        run.addArgs(&.{ "recognize", "--start", "integer", "--input", case.input, "--grammar" });
+        run.addFileArg(b.path("examples/integer.ebnf"));
+        run.expectStdErrMatch(case.message);
+        run.expectExitCode(case.exit_code);
+        test_step.dependOn(&run.step);
+    }
+
     // Benchmark executable
     const benchmark = b.addExecutable(.{
         .name = "benchmark",

@@ -223,6 +223,6 @@ fn cmdRecognize(alloc: std.mem.Allocator, argv: []const [:0]const u8) !void {
         } else {
             std.debug.print("REJECT {s} \"{s}\": Unexpected @{d}\n", .{ start_rule.?, input.?, idx });
         }
-        std.process.exit(1);
     }
+    std.process.exit(1);
 }

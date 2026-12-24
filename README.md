@@ -66,7 +66,13 @@ on failure prints
 REJECT <rule> "<input>": <reason> @<index>
 ```
 
-**Errors** (fail closed): `SyntaxError, UndefinedSymbol, DuplicateRule, LeftRecursion, EmptyRepetition, UnreachableRule, AmbiguousChoice, IoError`.
+and exits with a non-zero status.
+
+**Errors** (fail closed): `SyntaxError, UndefinedSymbol, DuplicateRule, LeftRecursion, EmptyRepetition, UnreachableRule, AmbiguousChoice, IoError, NestingTooDeep, StepLimitExceeded`.
+
+**Limits**: grammars may nest brackets 256 levels deep (`ParseOptions.max_depth`, also in `bnf.parseWithOptions`). `recognize` allows 2048 nested expressions and 16 Mi steps; `recognizeOpts` takes other limits.
+
+`NestingTooDeep` and `StepLimitExceeded` are new members of `Error`; `NestingTooDeep` is also new in `bnf.ParseError`, and both are new in `bnf.gen.GenError`. A `switch` that lists every error of these sets without `else` has to handle them.
 
 ### Permissive Mode
 
@@ -250,7 +256,9 @@ directly. Generation is termination-hardened against unit-production cycles
 and escape-less recursive rules: it always produces a finite sentence (or
 returns `error.NoFiniteDerivation` up front if the start rule truly has none),
 falling back to each region's minimal-cost derivation once a configurable
-`max_depth`/`max_len` budget is exceeded.
+`max_depth`/`max_len` budget is exceeded. `max_steps` and `max_nesting` are hard
+limits: exceeding them returns `error.StepLimitExceeded` or
+`error.NestingTooDeep`.
 
 This module is exercised end-to-end against the real, unmodified ISO/IEC
 39075 GQL BNF artifact vendored at `testdata/ISO_IEC_39075.bnf.txt` — see the
