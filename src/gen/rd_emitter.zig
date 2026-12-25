@@ -51,6 +51,8 @@ fn emitRuleBody(w: *Writer, e: ast.ExprRef, level: usize, counter: *usize) !void
     switch (e.*) {
         .empty => {
             try indent(w, level);
+            try w.writeAll("_ = c;\n");
+            try indent(w, level);
             try w.writeAll("return true;\n");
         },
         .literal => |lit| {
@@ -79,8 +81,15 @@ fn emitSeq(w: *Writer, items: []ast.ExprRef, level: usize, counter: *usize) !voi
         try w.writeAll("return true;\n");
         return;
     }
-    try indent(w, level);
-    try w.writeAll("const m = c.save();\n");
+    // Optional items restore the position themselves; an unused `m` would not compile.
+    for (items) |it| switch (it.*) {
+        .opt, .rep => {},
+        else => {
+            try indent(w, level);
+            try w.writeAll("const m = c.save();\n");
+            break;
+        },
+    };
     for (items) |it| switch (it.*) {
         .opt => |sub| try emitOptStmt(w, sub, level, counter),
         .rep => |sub| try emitRepStmt(w, sub, level, counter),

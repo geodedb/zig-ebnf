@@ -464,6 +464,44 @@ test "cli demo file emitted when flag set" {
     try std.testing.expect(found);
 }
 
+test "generated files have no unused names" {
+    const gpa = std.testing.allocator;
+    const grammars = [_][]const u8{
+        "a ::= [\"x\"] {\"y\"}",
+        "a ::= [\"x\"] {\"y\"} \"z\"",
+        "a ::= \"w\" ([\"x\"] {\"y\"})",
+        "a ::= {\"z\" ([\"x\"] | [\"y\"] {\"w\"})}",
+        "a ::= \"\"",
+        "a ::= \"\" \"\"",
+        "a ::= \"x\" | \"\"",
+        "a ::= [\"x\"]",
+        "a ::= {\"x\"}",
+        "a ::= undefined_rule",
+    };
+    for (grammars) |src| {
+        for ([_]GenBackend{ .RecursiveDescent, .Stub }) |backend| {
+            var astv = try parseEbnfOpts(gpa, src, .{ .permissive = true });
+            defer astv.deinit();
+            var gen = try generateZig(gpa, &astv, .{ .backend = backend, .start_rule = "a", .emit_cli_demo = true });
+            defer gen.deinit(gpa);
+            for (gen.files) |file| {
+                if (!std.mem.endsWith(u8, file.path, ".zig")) continue;
+                const code = try gpa.dupeZ(u8, file.contents);
+                defer gpa.free(code);
+                var tree = try std.zig.Ast.parse(gpa, code, .zig);
+                defer tree.deinit(gpa);
+                try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
+                var zir = try std.zig.AstGen.generate(gpa, tree);
+                defer zir.deinit(gpa);
+                if (zir.hasCompileErrors()) {
+                    std.debug.print("{s} ({s}):\n{s}\n", .{ src, file.path, code });
+                    return error.GeneratedCodeDoesNotCompile;
+                }
+            }
+        }
+    }
+}
+
 test "golden emission rd integer grammar" {
     const gpa = std.testing.allocator;
     const src =

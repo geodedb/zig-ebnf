@@ -1,0 +1,4 @@
+number  ::= prefix nothing "1"
+prefix  ::= [ sign ] { "0" }
+sign    ::= "+" | "-"
+nothing ::= ""

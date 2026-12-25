@@ -15,16 +15,25 @@ const tp = if (build_options.enable_tp) @import("thread_pool") else struct {
 };
 
 var global_pool: if (build_options.enable_tp) ?tp.ThreadPool else void = if (build_options.enable_tp) null else {};
+/// Only tests change this, to make the creation of the pool fail.
+var pool_allocator: std.mem.Allocator = std.heap.page_allocator;
 var pool_mutex: if (build_options.enable_tp) tp.sync.Mutex else void = if (build_options.enable_tp) .{} else {};
 
+/// Panics if the pool cannot be created. The parallel operations of this module
+/// do not: without a pool they run in the calling thread.
 pub fn getPool() if (build_options.enable_tp) *tp.ThreadPool else void {
     if (!build_options.enable_tp) return;
 
+    return availablePool() orelse @panic("thread-pool: init failed");
+}
+
+/// Like `getPool()`, but null if the pool cannot be created.
+fn availablePool() ?*tp.ThreadPool {
     pool_mutex.lock();
     defer pool_mutex.unlock();
 
     if (global_pool == null) {
-        global_pool = tp.ThreadPool.init(std.heap.page_allocator, .{}) catch @panic("thread-pool: init failed");
+        global_pool = tp.ThreadPool.init(pool_allocator, .{}) catch return null;
     }
     return &global_pool.?;
 }
@@ -48,11 +57,12 @@ pub fn deinitPool() void {
 const MAX_CHUNKS = 64;
 
 /// Run `process` on every chunk, on the pool as far as it takes them.
+/// Without a pool, everything runs in the calling thread.
 ///
 /// The pool may accept none or only the first part of a batch, and it drops
 /// waiting tasks when it is cancelled. Whatever did not run there runs in the
 /// calling thread, so on return every chunk has been processed exactly once.
-fn runBatch(comptime Chunk: type, pool: *tp.ThreadPool, chunks: []Chunk) void {
+fn runBatch(comptime Chunk: type, pool: ?*tp.ThreadPool, chunks: []Chunk) void {
     const Tracked = struct {
         chunk: *Chunk,
         done: bool = false,
@@ -71,11 +81,13 @@ fn runBatch(comptime Chunk: type, pool: *tp.ThreadPool, chunks: []Chunk) void {
         task.* = .{ .task_fn = Tracked.run, .ctx = t };
     }
 
-    // Not `pool.waitGroup()`, which asserts that the pool still runs.
-    var wg: tp.WaitGroup = .{};
-    // After an error the pool has taken no task.
-    _ = pool.submitBatch(batch[0..chunks.len], .{ .wait_group = &wg }) catch {};
-    wg.wait();
+    if (pool) |p| {
+        // Not `p.waitGroup()`, which asserts that the pool still runs.
+        var wg: tp.WaitGroup = .{};
+        // After an error the pool has taken no task.
+        _ = p.submitBatch(batch[0..chunks.len], .{ .wait_group = &wg }) catch {};
+        wg.wait();
+    }
 
     for (tracked[0..chunks.len]) |*t| {
         if (!t.done) t.chunk.process();
@@ -124,7 +136,7 @@ pub fn parallelProcessRules(
         return valid_count;
     }
 
-    const pool = getPool();
+    const pool = availablePool();
     const chunk_size = @max(THRESHOLD, std.math.divCeil(usize, rules.len, MAX_CHUNKS) catch unreachable);
 
     var chunks: [MAX_CHUNKS]RuleChunk(T) = undefined;
@@ -186,7 +198,7 @@ pub fn parallelCount(
         return count;
     }
 
-    const pool = getPool();
+    const pool = availablePool();
     const chunk_size = @max(THRESHOLD, std.math.divCeil(usize, items.len, MAX_CHUNKS) catch unreachable);
 
     var chunks: [MAX_CHUNKS]CountChunk(T) = undefined;
@@ -252,4 +264,14 @@ test "parallel operations finish in the calling thread when the pool is shut dow
     defer deinitPool();
     try getPool().shutdown(.drain, null);
     for ([_]usize{ 8, 64, 1000, 4097 }) |length| try expectAllProcessed(length);
+}
+
+test "parallel operations work without a pool" {
+    if (!build_options.enable_tp) return error.SkipZigTest;
+
+    deinitPool();
+    pool_allocator = std.testing.failing_allocator;
+    defer pool_allocator = std.heap.page_allocator;
+    for ([_]usize{ 8, 64, 1000, 4097 }) |length| try expectAllProcessed(length);
+    try std.testing.expect(global_pool == null);
 }

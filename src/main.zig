@@ -40,8 +40,11 @@ pub fn main(init: std.process.Init) !void {
         try cmdGenerate(gpa, args[2..]);
     } else if (std.mem.eql(u8, cmd, "recognize")) {
         try cmdRecognize(gpa, args[2..]);
+    } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        printUsage();
     } else {
         printUsage();
+        return error.InvalidArgument;
     }
 }
 

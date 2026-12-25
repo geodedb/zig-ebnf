@@ -90,6 +90,45 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run.step);
     }
 
+    const usage_cases = [_]struct { command: []const u8, exit_code: u8 }{
+        .{ .command = "no-such-command", .exit_code = 1 },
+        .{ .command = "--help", .exit_code = 0 },
+    };
+    for (usage_cases) |case| {
+        const run = b.addRunArtifact(exe);
+        run.addArg(case.command);
+        run.expectStdErrMatch("zig-ebnf generate");
+        run.expectExitCode(case.exit_code);
+        test_step.dependOn(&run.step);
+    }
+
+    // The generated files compile, and the demo reports the result as `recognize` does.
+    const generate = b.addRunArtifact(exe);
+    generate.addArgs(&.{ "generate", "--emit-cli-demo", "--start", "number", "--module-name", "demo", "--out" });
+    const generated = generate.addOutputDirectoryArg("generated");
+    generate.addArg("--grammar");
+    generate.addFileArg(b.path("testdata/optional_only.ebnf"));
+    const demo = b.addExecutable(.{
+        .name = "cli_demo",
+        .root_module = b.createModule(.{
+            .root_source_file = generated.path(b, "demo/cli_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const demo_cases = [_]struct { input: []const u8, message: []const u8, exit_code: u8 }{
+        .{ .input = "+001", .message = "ACCEPT", .exit_code = 0 },
+        .{ .input = "x", .message = "REJECT unexpected", .exit_code = 1 },
+        .{ .input = "1x", .message = "REJECT trailing", .exit_code = 1 },
+    };
+    for (demo_cases) |case| {
+        const run = b.addRunArtifact(demo);
+        run.addArg(case.input);
+        run.expectStdErrMatch(case.message);
+        run.expectExitCode(case.exit_code);
+        test_step.dependOn(&run.step);
+    }
+
     // Benchmark executable
     const benchmark = b.addExecutable(.{
         .name = "benchmark",

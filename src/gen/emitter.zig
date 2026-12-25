@@ -110,9 +110,9 @@ pub fn emit(alloc: std.mem.Allocator, grammar: *const ast.AST, opts: GenOptions)
     if (opts.emit_cli_demo and opts.backend == .RecursiveDescent) {
         var demo_buf: std.ArrayList(u8) = .empty;
         defer demo_buf.deinit(alloc);
-        try demo_buf.appendSlice(alloc, "const std = @import(\"std\");\nconst gen = @import(\"mod.zig\");\npub fn main() !void {\n    var gpa = std.heap.page_allocator;\n    var args = try std.process.argsAlloc(gpa);\n    defer std.process.argsFree(gpa, args);\n    if (args.len < 2) { std.debug.print(\"usage: <prog> <input>\\n\", .{}); return; }\n    const input = args[1];\n    gen.");
+        try demo_buf.appendSlice(alloc, "const std = @import(\"std\");\nconst gen = @import(\"mod.zig\");\npub fn main(init: std.process.Init) !void {\n    const args = try init.minimal.args.toSlice(init.arena.allocator());\n    if (args.len < 2) { std.debug.print(\"usage: <prog> <input>\\n\", .{}); return; }\n    const input = args[1];\n    gen.");
         try demo_buf.print(alloc, "{f}", .{recognizeFn(opts.start_rule)});
-        try demo_buf.appendSlice(alloc, "(input) catch |e| switch (e) { error.Unexpected => std.debug.print(\"REJECT unexpected\\n\", .{}), error.Trailing => std.debug.print(\"REJECT trailing\\n\", .{}), };\n    std.debug.print(\"ACCEPT\\n\", .{});\n}\n");
+        try demo_buf.appendSlice(alloc, "(input) catch |e| {\n        switch (e) {\n            error.Unexpected => std.debug.print(\"REJECT unexpected\\n\", .{}),\n            error.Trailing => std.debug.print(\"REJECT trailing\\n\", .{}),\n        }\n        std.process.exit(1);\n    };\n    std.debug.print(\"ACCEPT\\n\", .{});\n}\n");
         const demo_code = try demo_buf.toOwnedSlice(alloc);
         try appendFile(alloc, &files, opts.module_name, "cli_demo.zig", demo_code);
     }
