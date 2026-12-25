@@ -872,7 +872,7 @@ test "nullable rules" {
     }
 }
 
-test "nullable rules are found in linear time" {
+test "nullable rules are found through a long chain" {
     const gpa = std.testing.allocator;
     var src: std.ArrayList(u8) = .empty;
     defer src.deinit(gpa);
